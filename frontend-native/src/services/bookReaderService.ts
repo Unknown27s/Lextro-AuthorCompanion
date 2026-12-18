@@ -1,13 +1,12 @@
 /**
- * Book Reader — parses a book once and serves its pages.
- *
- * Parsing a full novel is expensive, so results are memoised in memory for the
- * session; `invalidate` drops one book (after a re-download, for example).
+ * Book Reader — parses a book once, persists the parsed pages to disk on
+ * native, and caches the inverted search index lazily per book.
  */
 
 import type { Book, BookPage, Chapter } from '../types/books';
 import { bookLibraryService } from './bookLibraryService';
 import { parseEpub, parseTxt } from './bookParser';
+import { buildInvertedWordIndex, type InvertedWordIndex } from './bookWordIndex';
 
 interface ParsedBook {
   pages: BookPage[];
@@ -25,13 +24,44 @@ async function parseBook(book: Book): Promise<ParsedBook> {
 
 class BookReaderService {
   private cache = new Map<string, ParsedBook>();
+  private searchIndexCache = new Map<string, InvertedWordIndex>();
 
   async load(book: Book): Promise<ParsedBook> {
     const cached = this.cache.get(book.id);
     if (cached) return cached;
+
+    // Try persisted gzipped parsed-pages cache (optional so test mocks stay minimal).
+    if (typeof bookLibraryService.readParsedCache === 'function') {
+      const rawCache = await bookLibraryService.readParsedCache(book.id);
+      if (rawCache) {
+        try {
+          const restored = JSON.parse(rawCache) as ParsedBook;
+          if (Array.isArray(restored.pages) && Array.isArray(restored.chapters)) {
+            this.cache.set(book.id, restored);
+            return restored;
+          }
+        } catch {
+          // corrupt cache — fall through to full parse
+        }
+      }
+    }
+
     const parsed = await parseBook(book);
     this.cache.set(book.id, parsed);
+
+    if (typeof bookLibraryService.writeParsedCache === 'function') {
+      void bookLibraryService.writeParsedCache(book.id, JSON.stringify(parsed));
+    }
+
     return parsed;
+  }
+
+  getSearchIndex(bookId: string, pages: BookPage[]): InvertedWordIndex {
+    const cached = this.searchIndexCache.get(bookId);
+    if (cached) return cached;
+    const built = buildInvertedWordIndex(pages);
+    this.searchIndexCache.set(bookId, built);
+    return built;
   }
 
   async getPage(book: Book, pageIndex: number): Promise<BookPage | null> {
@@ -48,6 +78,10 @@ class BookReaderService {
 
   invalidate(bookId: string): void {
     this.cache.delete(bookId);
+    this.searchIndexCache.delete(bookId);
+    if (typeof bookLibraryService.deleteParsedCache === 'function') {
+      void bookLibraryService.deleteParsedCache(bookId);
+    }
   }
 }
 

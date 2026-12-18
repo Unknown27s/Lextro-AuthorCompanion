@@ -40,40 +40,50 @@ export default function ScreenShell({ children, onSearchClick }: ScreenShellProp
         onCameraClick={() => setCameraOpen(true)}
       />
       {children}
-      <CameraModal visible={cameraOpen} onClose={() => setCameraOpen(false)} />
-      <SettingsModal
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        onEditProfile={() => navigation.navigate('Profile')}
-        onChangePassword={() => navigation.navigate('Profile')}
-        onExportData={() => navigation.navigate('Profile')}
-        onAbout={() => setAboutOpen(true)}
-        onDailyReminder={() => setDailyReminderOpen(true)}
-        onPracticeSettings={() => setPracticeSettingsOpen(true)}
-      />
-      <Modal
-        visible={aboutOpen}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setAboutOpen(false)}
-      >
-        <AboutScreen onClose={() => setAboutOpen(false)} />
-      </Modal>
-      <Modal
-        visible={dailyReminderOpen}
-        animationType="slide"
-        onRequestClose={() => setDailyReminderOpen(false)}
-      >
-        <DailyReminderScreen onClose={() => setDailyReminderOpen(false)} />
-      </Modal>
-      <Modal
-        visible={practiceSettingsOpen}
-        animationType="slide"
-        onRequestClose={() => setPracticeSettingsOpen(false)}
-      >
-        <PracticeSettingsScreen onClose={() => setPracticeSettingsOpen(false)} />
-      </Modal>
+      {cameraOpen && (
+        <CameraModal visible onClose={() => setCameraOpen(false)} />
+      )}
+      {settingsOpen && (
+        <SettingsModal
+          isOpen
+          onClose={() => setSettingsOpen(false)}
+          onEditProfile={() => navigation.navigate('Profile')}
+          onChangePassword={() => navigation.navigate('Profile')}
+          onExportData={() => navigation.navigate('Profile')}
+          onAbout={() => setAboutOpen(true)}
+          onDailyReminder={() => setDailyReminderOpen(true)}
+          onPracticeSettings={() => setPracticeSettingsOpen(true)}
+        />
+      )}
+      {aboutOpen && (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          statusBarTranslucent
+          onRequestClose={() => setAboutOpen(false)}
+        >
+          <AboutScreen onClose={() => setAboutOpen(false)} />
+        </Modal>
+      )}
+      {dailyReminderOpen && (
+        <Modal
+          visible
+          animationType="slide"
+          onRequestClose={() => setDailyReminderOpen(false)}
+        >
+          <DailyReminderScreen onClose={() => setDailyReminderOpen(false)} />
+        </Modal>
+      )}
+      {practiceSettingsOpen && (
+        <Modal
+          visible
+          animationType="slide"
+          onRequestClose={() => setPracticeSettingsOpen(false)}
+        >
+          <PracticeSettingsScreen onClose={() => setPracticeSettingsOpen(false)} />
+        </Modal>
+      )}
     </View>
   );
 }

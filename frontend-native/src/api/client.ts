@@ -40,26 +40,13 @@ export const dictionaryApi = {
       throw new Error('Word cannot be empty');
     }
 
-    // 1. Check Storage cache first (fastest)
-    try {
-      const cachedData = await storageService.getItem(
-        `word_${normalizedWord}`,
-      );
-      if (cachedData) {
-        console.log('[api] Found in cache:', normalizedWord);
-        return cachedData;
-      }
-    } catch (error) {
-      console.warn('[api] Failed to access cache:', error);
-    }
-
-    // 2. Prebuilt SQLite dictionary (instant on native — seeded once from the
-    //    bundled lextro.db.gz; does not require the in-memory dictionary load).
+    // 1. Prebuilt SQLite dictionary (primary-key lookup with in-memory LRU cache;
+    //    avoids AsyncStorage bloat for offline words).
     try {
       const sqliteWord = await sqliteService.getWord(normalizedWord);
       if (sqliteWord) {
         // Rebuild the dual shape transformToVocabItem expects.
-        const shaped = {
+        return {
           ...sqliteWord,
           meanings: [
             {
@@ -74,25 +61,31 @@ export const dictionaryApi = {
             },
           ],
         };
-        await storageService.setItem(`word_${normalizedWord}`, shaped, 30);
-        return shaped;
       }
     } catch (error) {
       console.warn('[api] SQLite dictionary lookup failed:', error);
     }
 
-    // 3. Check local indexed dictionary (instant, no network)
+    // 2. Check AsyncStorage cache (stores previously fetched online entries).
+    try {
+      const cachedData = await storageService.getItem(
+        `word_${normalizedWord}`,
+      );
+      if (cachedData) {
+        console.log('[api] Found in cache:', normalizedWord);
+        return cachedData;
+      }
+    } catch (error) {
+      console.warn('[api] Failed to access cache:', error);
+    }
+
+    // 3. Check local indexed dictionary (fallback when SQLite misses/unavailable).
     try {
       const wordData = await wordLoadingService.getWord(normalizedWord);
       if (wordData) {
         console.log(
           '[api] Found in offline dictionary:',
           normalizedWord,
-        );
-        await storageService.setItem(
-          `word_${normalizedWord}`,
-          wordData,
-          30,
         );
         return wordData;
       }
@@ -211,6 +204,16 @@ export const dictionaryApi = {
   },
 };
 
+let cachedUserVocabRaw: string | null = null;
+let cachedUserVocab: UserVocabItem[] | null = null;
+
+function setUserVocabStorage(items: UserVocabItem[]): void {
+  const raw = JSON.stringify(items);
+  cachedUserVocabRaw = raw;
+  cachedUserVocab = items;
+  localStoragePolyfill.setItem('userVocab', raw);
+}
+
 /**
  * Local Storage API — now uses the localStorage polyfill for RN compatibility.
  * Preserves the exact same synchronous API surface as the web version.
@@ -218,11 +221,18 @@ export const dictionaryApi = {
 export const localStorageApi = {
   getUserVocab: (): UserVocabItem[] => {
     const data = localStoragePolyfill.getItem('userVocab');
-    if (!data) return [];
+    if (!data) {
+      cachedUserVocabRaw = null;
+      cachedUserVocab = null;
+      return [];
+    }
+    if (data === cachedUserVocabRaw && cachedUserVocab !== null) {
+      return cachedUserVocab;
+    }
 
     try {
       const parsed = JSON.parse(data);
-      return Array.isArray(parsed)
+      const items: UserVocabItem[] = Array.isArray(parsed)
         ? parsed
             .map((item: any) => ({
               id: item.id,
@@ -237,6 +247,9 @@ export const localStorageApi = {
                 item?.vocab_item?.word && item?.vocab_item_id,
             )
         : [];
+      cachedUserVocabRaw = data;
+      cachedUserVocab = items;
+      return items;
     } catch {
       return [];
     }
@@ -247,15 +260,17 @@ export const localStorageApi = {
     vocabItem: VocabItem,
     status: 'saved' | 'learning' | 'mastered' = 'saved',
   ): UserVocabItem => {
-    const userVocab = localStorageApi.getUserVocab();
-    const exists = userVocab.find(
+    const userVocab = [...localStorageApi.getUserVocab()];
+    const existingIndex = userVocab.findIndex(
       (uv) => uv.vocab_item_id === vocabItemId,
     );
 
-    if (exists) {
-      exists.status = status;
+    let saved: UserVocabItem;
+    if (existingIndex >= 0) {
+      saved = { ...userVocab[existingIndex], status };
+      userVocab[existingIndex] = saved;
     } else {
-      const newItem: UserVocabItem = {
+      saved = {
         id: `${vocabItemId}-${Date.now()}`,
         vocab_item_id: vocabItemId,
         vocab_item: vocabItem,
@@ -263,10 +278,10 @@ export const localStorageApi = {
         practice_score: 0,
         added_at: new Date().toISOString(),
       };
-      userVocab.push(newItem);
+      userVocab.push(saved);
     }
 
-    localStoragePolyfill.setItem('userVocab', JSON.stringify(userVocab));
+    setUserVocabStorage(userVocab);
 
     // Also sync to storage service in background
     storageService
@@ -277,15 +292,14 @@ export const localStorageApi = {
       })
       .catch(console.warn);
 
-    return userVocab.find(
-      (uv) => uv.vocab_item_id === vocabItemId,
-    ) as UserVocabItem;
+    return saved;
   },
 
   removeVocab: (userVocabId: string): void => {
-    let userVocab = localStorageApi.getUserVocab();
-    userVocab = userVocab.filter((uv) => uv.id !== userVocabId);
-    localStoragePolyfill.setItem('userVocab', JSON.stringify(userVocab));
+    const userVocab = localStorageApi
+      .getUserVocab()
+      .filter((uv) => uv.id !== userVocabId);
+    setUserVocabStorage(userVocab);
 
     storageService
       .addToSyncQueue('delete_vocab', { user_vocab_id: userVocabId })
@@ -296,12 +310,16 @@ export const localStorageApi = {
     userVocabId: string,
     isCorrect: boolean,
   ): void => {
-    const userVocab = localStorageApi.getUserVocab();
-    const item = userVocab.find((uv) => uv.id === userVocabId);
-    if (item) {
-      item.practice_score =
-        item.practice_score * 0.8 + (isCorrect ? 1 : 0) * 0.2;
-      localStoragePolyfill.setItem('userVocab', JSON.stringify(userVocab));
+    const userVocab = [...localStorageApi.getUserVocab()];
+    const index = userVocab.findIndex((uv) => uv.id === userVocabId);
+    if (index >= 0) {
+      const item = userVocab[index];
+      userVocab[index] = {
+        ...item,
+        practice_score:
+          item.practice_score * 0.8 + (isCorrect ? 1 : 0) * 0.2,
+      };
+      setUserVocabStorage(userVocab);
     }
   },
 

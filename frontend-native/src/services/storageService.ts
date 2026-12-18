@@ -267,5 +267,5 @@ class StorageService {
 
 export const storageService = new StorageService();
 
-// Auto-initialize
-storageService.init().catch(console.error);
+// Do not auto-start the 30s syncQueue polling interval at module load —
+// `processQueueItem` is currently a no-op placeholder for offline-first mode.

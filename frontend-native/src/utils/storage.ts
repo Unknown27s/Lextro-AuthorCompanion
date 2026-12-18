@@ -22,10 +22,17 @@ let isHydrated = false;
 export const hydrateStorage = async (): Promise<void> => {
   if (isHydrated) return;
   try {
-    const keys = await AsyncStorage.getAllKeys();
-    const pairs = await AsyncStorage.multiGet([...keys]);
-    for (const [key, value] of pairs) {
-      if (value !== null) cache.set(key, value);
+    const allKeys = await AsyncStorage.getAllKeys();
+    // Skip async-only cache keys (`storage_*` holds looked-up dictionary words
+    // and can grow unboundedly; `syncQueue` is read directly via AsyncStorage).
+    const keys = allKeys.filter(
+      (key) => !key.startsWith('storage_') && key !== 'syncQueue',
+    );
+    if (keys.length > 0) {
+      const pairs = await AsyncStorage.multiGet(keys);
+      for (const [key, value] of pairs) {
+        if (value !== null) cache.set(key, value);
+      }
     }
     isHydrated = true;
   } catch (e) {

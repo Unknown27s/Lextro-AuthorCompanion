@@ -364,7 +364,9 @@ export default function PracticeScreen() {
           <Text style={styles.modeDesc}>PHOTOGRAPH A PAGE · CAPTURE WORDS TO SAVE</Text>
         </TouchableOpacity>
 
-        <CameraModal visible={cameraOpen} onClose={() => setCameraOpen(false)} />
+        {cameraOpen && (
+          <CameraModal visible onClose={() => setCameraOpen(false)} />
+        )}
 
         {/* Practice settings */}
         <Modal

@@ -9,10 +9,12 @@
 import { Platform } from 'react-native';
 import { Asset } from 'expo-asset';
 import { Directory, File, Paths } from 'expo-file-system';
+import { deflate, inflate } from 'pako';
 import type { Book, BookFormat } from '../types/books';
 import type { BookResult } from './bookApi';
 
 const LIBRARY_DIR = 'LextroBooks';
+const CACHE_DIR = 'cache';
 const INDEX_NAME = 'library.json';
 
 export const BOOK_NOT_FOUND = 'BOOK_NOT_FOUND';
@@ -38,6 +40,9 @@ interface BookStore {
   readText(fileUri: string): Promise<string>;
   readBytes(fileUri: string): Promise<Uint8Array>;
   deleteFile(fileUri: string): Promise<void>;
+  readCache?(cacheName: string): Promise<string | null>;
+  writeCache?(cacheName: string, json: string): Promise<void>;
+  deleteCache?(cacheName: string): Promise<void>;
 }
 
 interface PickedBook {
@@ -215,6 +220,41 @@ class NativeBookStore implements BookStore {
     const file = new File(fileUri);
     if (file.exists) file.delete();
   }
+
+  private cacheDir(): Directory {
+    return new Directory(this.libraryDir(), CACHE_DIR);
+  }
+
+  async readCache(cacheName: string): Promise<string | null> {
+    try {
+      const file = new File(this.cacheDir(), cacheName);
+      if (!file.exists) return null;
+      const bytes = await file.bytes();
+      return inflate(bytes, { toText: true }) as string;
+    } catch {
+      return null;
+    }
+  }
+
+  async writeCache(cacheName: string, json: string): Promise<void> {
+    try {
+      const dir = this.cacheDir();
+      if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+      const file = new File(dir, cacheName);
+      file.write(deflate(json));
+    } catch {
+      // Cache write failure is non-fatal — book still opens from source file.
+    }
+  }
+
+  async deleteCache(cacheName: string): Promise<void> {
+    try {
+      const file = new File(this.cacheDir(), cacheName);
+      if (file.exists) file.delete();
+    } catch {
+      // ignore missing cache
+    }
+  }
 }
 
 class BrowserBookStore implements BookStore {
@@ -312,7 +352,24 @@ class BookLibraryService {
     const books = await store.readIndex();
     const book = books.find((existing) => existing.id === bookId);
     if (book?.fileUri) await store.deleteFile(book.fileUri);
+    await this.deleteParsedCache(bookId);
     await store.writeIndex(books.filter((existing) => existing.id !== bookId));
+  }
+
+  private parsedCacheName(bookId: string): string {
+    return `${bookId.replace(/[^a-zA-Z0-9._-]/g, '_')}.pages.json.gz`;
+  }
+
+  async readParsedCache(bookId: string): Promise<string | null> {
+    return store.readCache ? store.readCache(this.parsedCacheName(bookId)) : null;
+  }
+
+  async writeParsedCache(bookId: string, json: string): Promise<void> {
+    if (store.writeCache) await store.writeCache(this.parsedCacheName(bookId), json);
+  }
+
+  async deleteParsedCache(bookId: string): Promise<void> {
+    if (store.deleteCache) await store.deleteCache(this.parsedCacheName(bookId));
   }
 
   async save(book: Book, content: string | Uint8Array): Promise<Book> {

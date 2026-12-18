@@ -7,7 +7,7 @@
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
-import { View, Text, ActivityIndicator, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import * as Speech from 'expo-speech';
@@ -32,10 +32,12 @@ const toPosAbbr = (pos: string): string => {
 };
 
 export default function HomeScreen() {
-    const [savedCount, setSavedCount] = useState(0);
-    const [stats, setStats] = useState<Statistics>(spacedRepetitionService.getStatistics());
-    const [dailyWord, setDailyWord] = useState<VocabItem | null>(null);
-    const [loading, setLoading] = useState(true);
+    const [savedCount, setSavedCount] = useState(() => localStorageApi.getUserVocab().length);
+    const [stats, setStats] = useState<Statistics>(() => spacedRepetitionService.getStatistics());
+    const [dailyWord, setDailyWord] = useState<VocabItem | null>(() => {
+        const vocab = localStorageApi.getUserVocab();
+        return vocab.length > 0 ? vocab[0].vocab_item : null;
+    });
     const [detailWord, setDetailWord] = useState<VocabItem | null>(null);
     const navigation = useNavigation<BottomTabNavigationProp<TabParamList>>();
 
@@ -47,7 +49,7 @@ export default function HomeScreen() {
         // Update stats
         setStats(spacedRepetitionService.getStatistics());
 
-        // Get a daily word (random from dictionary or first saved word)
+        // Get a daily word (random from saved words or dictionary fallback)
         if (vocab.length > 0) {
             const randomItem = vocab[Math.floor(Math.random() * vocab.length)];
             setDailyWord(randomItem.vocab_item);
@@ -65,8 +67,6 @@ export default function HomeScreen() {
                     // dictionary not loaded yet — shell still renders
                 });
         }
-
-        setLoading(false);
     }, []);
 
     useFocusEffect(
@@ -89,17 +89,6 @@ export default function HomeScreen() {
             setSavedCount(localStorageApi.getUserVocab().length);
         }
     };
-
-    if (loading) {
-        return (
-            <ScreenShell>
-                <View style={styles.loadingContainer}>
-                    <ActivityIndicator size="large" color={colors.primary} />
-                    <Text style={styles.loadingText}>[ LOADING LEXTRO ]</Text>
-                </View>
-            </ScreenShell>
-        );
-    }
 
     return (
         <ScreenShell>

@@ -191,9 +191,13 @@ export const spacedRepetitionService = {
   getStatistics: (): Statistics => {
     const cached = localStorage.getItem(STATS_CACHE_KEY);
     if (cached) {
-      const cacheTime = JSON.parse(cached).timestamp;
-      if (Date.now() - cacheTime < 60_000) {
-        return JSON.parse(cached).data;
+      try {
+        const parsed = JSON.parse(cached) as { timestamp: number; data: Statistics };
+        if (Date.now() - parsed.timestamp < 60_000) {
+          return parsed.data;
+        }
+      } catch {
+        // corrupt cache — recompute below
       }
     }
 

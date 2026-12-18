@@ -5,7 +5,7 @@
  * wraps naturally, while each span keeps its own press target.
  */
 
-import React, { useMemo } from 'react';
+import React, { memo, useCallback, useMemo } from 'react';
 import { StyleSheet, Text } from 'react-native';
 import { colors, fonts } from '../../theme';
 import { normalizeToken } from '../../services/bookWordIndex';
@@ -20,28 +20,54 @@ interface PageTextProps {
 const WORD_OR_GAP = /([A-Za-z][A-Za-z'-]*)/g;
 const STARTS_WITH_LETTER = /^[A-Za-z]/;
 
+const WordSpan = memo(function WordSpan({
+  part,
+  token,
+  active,
+  onPress,
+}: {
+  part: string;
+  token: string;
+  active: boolean;
+  onPress: (word: string) => void;
+}) {
+  const handlePress = useCallback(() => onPress(token), [onPress, token]);
+  return (
+    <Text
+      style={active ? styles.wordActive : undefined}
+      onPress={handlePress}
+      suppressHighlighting
+    >
+      {part}
+    </Text>
+  );
+});
+
 export function PageText({ text, onWordPress, activeWord, fontSize = 19 }: PageTextProps) {
-  const parts = useMemo(() => text.split(WORD_OR_GAP), [text]);
+  const parts = useMemo(
+    () =>
+      text.split(WORD_OR_GAP).map((part) => ({
+        part,
+        token: STARTS_WITH_LETTER.test(part) ? normalizeToken(part) : null,
+      })),
+    [text],
+  );
 
   return (
     <Text style={[styles.page, { fontSize, lineHeight: Math.round(fontSize * 1.75) }]}>
-      {parts.map((part, index) => {
-        const token = STARTS_WITH_LETTER.test(part) ? normalizeToken(part) : null;
-        if (!token) {
-          return <Text key={index}>{part}</Text>;
-        }
-        const isActive = activeWord === token;
-        return (
-          <Text
+      {parts.map(({ part, token }, index) =>
+        token ? (
+          <WordSpan
             key={index}
-            style={isActive ? styles.wordActive : undefined}
-            onPress={() => onWordPress(token)}
-            suppressHighlighting
-          >
-            {part}
-          </Text>
-        );
-      })}
+            part={part}
+            token={token}
+            active={activeWord === token}
+            onPress={onWordPress}
+          />
+        ) : (
+          <Text key={index}>{part}</Text>
+        ),
+      )}
     </Text>
   );
 }

@@ -10,29 +10,64 @@ const BOOKMARKS_KEY = 'bookmarks';
 
 type PositionMap = Record<string, ReadingPosition>;
 
+let cachedPositionsRaw: string | null = null;
+let cachedPositions: PositionMap | null = null;
+let cachedBookmarksRaw: string | null = null;
+let cachedBookmarks: Bookmark[] | null = null;
+
 function readPositions(): PositionMap {
   const raw = localStorage.getItem(POSITIONS_KEY);
-  if (!raw) return {};
+  if (!raw) {
+    cachedPositionsRaw = null;
+    cachedPositions = null;
+    return {};
+  }
+  if (raw === cachedPositionsRaw && cachedPositions !== null) {
+    return cachedPositions;
+  }
   try {
-    return JSON.parse(raw) as PositionMap;
+    const parsed = JSON.parse(raw) as PositionMap;
+    cachedPositionsRaw = raw;
+    cachedPositions = parsed;
+    return parsed;
   } catch {
     return {};
   }
 }
 
+function writePositions(positions: PositionMap): void {
+  const raw = JSON.stringify(positions);
+  cachedPositionsRaw = raw;
+  cachedPositions = positions;
+  localStorage.setItem(POSITIONS_KEY, raw);
+}
+
 function readBookmarks(): Bookmark[] {
   const raw = localStorage.getItem(BOOKMARKS_KEY);
-  if (!raw) return [];
+  if (!raw) {
+    cachedBookmarksRaw = null;
+    cachedBookmarks = null;
+    return [];
+  }
+  if (raw === cachedBookmarksRaw && cachedBookmarks !== null) {
+    return cachedBookmarks;
+  }
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as Bookmark[]) : [];
+    const list = Array.isArray(parsed) ? (parsed as Bookmark[]) : [];
+    cachedBookmarksRaw = raw;
+    cachedBookmarks = list;
+    return list;
   } catch {
     return [];
   }
 }
 
 function writeBookmarks(marks: Bookmark[]): void {
-  localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(marks));
+  const raw = JSON.stringify(marks);
+  cachedBookmarksRaw = raw;
+  cachedBookmarks = marks;
+  localStorage.setItem(BOOKMARKS_KEY, raw);
 }
 
 class BookmarkService {
@@ -48,9 +83,8 @@ class BookmarkService {
       progress,
       updatedAt: new Date().toISOString(),
     };
-    const positions = readPositions();
-    positions[bookId] = position;
-    localStorage.setItem(POSITIONS_KEY, JSON.stringify(positions));
+    const positions = { ...readPositions(), [bookId]: position };
+    writePositions(positions);
     return position;
   }
 
@@ -69,6 +103,7 @@ class BookmarkService {
     pageIndex: number;
     chapterTitle?: string;
     excerpt: string;
+    note?: string;
   }): Bookmark {
     const bookmark: Bookmark = {
       id: `${input.bookId}-${input.pageIndex}-${Date.now()}`,
@@ -76,6 +111,7 @@ class BookmarkService {
       pageIndex: input.pageIndex,
       chapterTitle: input.chapterTitle,
       excerpt: input.excerpt.slice(0, 80),
+      note: input.note,
       createdAt: new Date().toISOString(),
     };
     writeBookmarks([...readBookmarks(), bookmark]);
@@ -96,6 +132,7 @@ class BookmarkService {
     pageIndex: number;
     chapterTitle?: string;
     excerpt: string;
+    note?: string;
   }): boolean {
     const existing = readBookmarks().find(
       (mark) => mark.bookId === input.bookId && mark.pageIndex === input.pageIndex,

@@ -100,6 +100,27 @@ const FTS_SCHEMA = `
   );
 `;
 
+const WORD_CACHE_LIMIT = 200;
+
+/**
+ * Compute the exclusive upper bound for a lexicographic prefix range query
+ * (`id >= prefix AND id < upperBound`). Returns null if every code unit is 0xFFFF.
+ */
+function prefixUpperBound(prefix: string): string | null {
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0xffff) {
+      return prefix.slice(0, i) + String.fromCharCode(code + 1);
+    }
+  }
+  return null;
+}
+
+export interface SearchWordOptions {
+  /** Skip parsing unused JSON array columns for faster list rendering. */
+  summary?: boolean;
+}
+
 /** Escape a single token for FTS5 MATCH (bareword + prefix form). */
 function escapeFtsToken(token: string): string {
   // Strip FTS5 special characters: " * : ^ ( ) { } ~
@@ -157,6 +178,17 @@ class SqliteService {
   private ftsAvailable = true;
   private seedPromise: Promise<void> | null = null;
   private seedFailed = false;
+  private wordCache = new Map<string, any | null>();
+
+  private cacheWord(key: string, value: any | null): void {
+    if (this.wordCache.has(key)) {
+      this.wordCache.delete(key);
+    } else if (this.wordCache.size >= WORD_CACHE_LIMIT) {
+      const oldest = this.wordCache.keys().next().value;
+      if (oldest !== undefined) this.wordCache.delete(oldest);
+    }
+    this.wordCache.set(key, value);
+  }
 
   /**
    * Native only: inflate the bundled prebuilt database (assets/lextro.db.gz,
@@ -354,82 +386,116 @@ class SqliteService {
   }
 
   /**
-   * FTS5 full-text search over word/definition/synonyms with prefix matching.
-   * Falls back to a plain LIKE scan if FTS5 MATCH is unavailable.
+   * Offline dictionary search over word/definition/synonyms with prefix matching.
+   * Fast path: single-token queries hit the PRIMARY KEY B-tree range index
+   * first (sub-ms even for "a", "th", "the") and only query FTS5 to fill any
+   * remaining slots. Falls back to LIKE if FTS5 MATCH is unavailable.
    */
-  async searchFts(query: string, limit: number = 15): Promise<any[]> {
+  async searchFts(
+    query: string,
+    limit: number = 15,
+    options: SearchWordOptions = {},
+  ): Promise<any[]> {
     const db = await this.getDb();
     if (!db) return [];
 
     const normalized = query.trim();
     if (!normalized) return [];
+    const lower = normalized.toLowerCase();
+    const summary = options.summary === true;
+    const isSingleToken = !/\s/.test(lower);
+
+    // Fast path: indexed PK prefix scan returns exact + prefix matches in <1ms.
+    let prefixRows: WordRow[] = [];
+    if (isSingleToken) {
+      prefixRows = await this.queryPrefixRows(db, lower, limit, summary);
+      if (prefixRows.length >= limit || lower.length < 2) {
+        return prefixRows.slice(0, limit).map((r) => this.mapWordRow(r, summary));
+      }
+    }
 
     if (!this.ftsAvailable) {
-      return this.likeSearch(db, normalized, limit);
+      const likeRows = await this.likeSearch(db, normalized, limit, summary);
+      return likeRows;
     }
 
     try {
       const match = buildMatchQuery(normalized);
-      if (!match) return [];
+      if (!match) {
+        return prefixRows.map((r) => this.mapWordRow(r, summary));
+      }
 
-      const rows = await db.getAllAsync<WordRow>(
-        `SELECT w.*
-           FROM words_fts f
+      // Query rowids + BM25 from FTS5 first without joining/sorting full rows,
+      // then hydrate only the remaining needed rows.
+      const remaining = limit - prefixRows.length;
+      const candidateLimit = Math.min(Math.max((remaining + prefixRows.length) * 2, limit), 150);
+      const selectCols = summary
+        ? 'w.word, w.pos, w.difficulty, w.definition'
+        : 'w.*';
+
+      const ftsRows = await db.getAllAsync<WordRow>(
+        `SELECT ${selectCols}
+           FROM (
+             SELECT rowid, bm25(words_fts) AS rank
+               FROM words_fts
+              WHERE words_fts MATCH ?
+              ORDER BY rank
+              LIMIT ?
+           ) f
            JOIN words w ON w.rowid = f.rowid
-          WHERE words_fts MATCH ?
-          ORDER BY
-            CASE
-              WHEN LOWER(w.word) = LOWER(?) THEN 0
-              WHEN LOWER(w.word) LIKE LOWER(?) THEN 1
-              ELSE 2
-            END,
-            bm25(words_fts)
-          LIMIT ?`,
+          ORDER BY f.rank`,
         match,
-        normalized,
-        `${normalized}%`,
-        limit,
+        candidateLimit,
       );
-      return rows.map((r) => ({
-        word: r.word,
-        definition: r.definition,
-        pos: r.pos,
-        difficulty: r.difficulty,
-        synonyms: parseJsonArray(r.synonyms),
-        antonyms: parseJsonArray(r.antonyms),
-        tags: parseJsonArray(r.tags),
-        example_corpus: r.example_corpus,
-        ai_example: r.ai_example,
-        created_at: r.created_at,
-      }));
+
+      const seen = new Set<string>();
+      const exact: WordRow[] = [];
+      const prefix: WordRow[] = [];
+      const rest: WordRow[] = [];
+
+      const pushRow = (row: WordRow) => {
+        const key = row.word.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        if (key === lower) exact.push(row);
+        else if (key.startsWith(lower)) prefix.push(row);
+        else rest.push(row);
+      };
+
+      for (const row of prefixRows) pushRow(row);
+      for (const row of ftsRows) pushRow(row);
+
+      return [...exact, ...prefix, ...rest]
+        .slice(0, limit)
+        .map((r) => this.mapWordRow(r, summary));
     } catch (error) {
       // MATCH may fail on exotic input — degrade to a LIKE scan.
       console.warn('[sqlite] FTS search failed, using LIKE fallback:', error);
       try {
-        return this.likeSearch(db, normalized, limit);
+        return this.likeSearch(db, normalized, limit, summary);
       } catch (fallbackError) {
         console.warn('[sqlite] LIKE fallback failed:', fallbackError);
-        return [];
+        return prefixRows.map((r) => this.mapWordRow(r, summary));
       }
     }
   }
 
-  private async likeSearch(
-    db: SQLiteDatabase,
-    normalized: string,
-    limit: number,
-  ): Promise<any[]> {
-    const rows = await db.getAllAsync<WordRow>(
-      `SELECT * FROM words
-        WHERE word LIKE ? OR definition LIKE ?
-        ORDER BY CASE WHEN word LIKE ? THEN 0 ELSE 1 END, word
-        LIMIT ?`,
-      `${normalized}%`,
-      `%${normalized}%`,
-      `${normalized}%`,
-      limit,
-    );
-    return rows.map((r) => ({
+  private mapWordRow(r: WordRow, summary: boolean): any {
+    if (summary) {
+      return {
+        word: r.word,
+        definition: r.definition,
+        pos: r.pos,
+        difficulty: r.difficulty,
+        synonyms: [],
+        antonyms: [],
+        tags: [],
+        example_corpus: '',
+        ai_example: '',
+        created_at: '',
+      };
+    }
+    return {
       word: r.word,
       definition: r.definition,
       pos: r.pos,
@@ -440,50 +506,102 @@ class SqliteService {
       example_corpus: r.example_corpus,
       ai_example: r.ai_example,
       created_at: r.created_at,
-    }));
+    };
   }
 
-  /** Words whose spelling starts with `prefix` (dictionary "RELATED" chips). */
+  private async queryPrefixRows(
+    db: SQLiteDatabase,
+    normalized: string,
+    limit: number,
+    summary: boolean,
+  ): Promise<WordRow[]> {
+    const upper = prefixUpperBound(normalized);
+    const selectCols = summary ? 'word, pos, difficulty, definition' : '*';
+    return upper
+      ? db.getAllAsync<WordRow>(
+          `SELECT ${selectCols} FROM words WHERE id >= ? AND id < ? ORDER BY id LIMIT ?`,
+          normalized,
+          upper,
+          limit,
+        )
+      : db.getAllAsync<WordRow>(
+          `SELECT ${selectCols} FROM words WHERE id >= ? ORDER BY id LIMIT ?`,
+          normalized,
+          limit,
+        );
+  }
+
+  private async likeSearch(
+    db: SQLiteDatabase,
+    normalized: string,
+    limit: number,
+    summary: boolean,
+  ): Promise<any[]> {
+    const selectCols = summary ? 'word, pos, difficulty, definition' : '*';
+    const rows = await db.getAllAsync<WordRow>(
+      `SELECT ${selectCols} FROM words
+        WHERE word LIKE ? OR definition LIKE ?
+        ORDER BY CASE WHEN word LIKE ? THEN 0 ELSE 1 END, word
+        LIMIT ?`,
+      `${normalized}%`,
+      `%${normalized}%`,
+      `${normalized}%`,
+      limit,
+    );
+    return rows.map((r) => this.mapWordRow(r, summary));
+  }
+
+  /**
+   * Words whose spelling starts with `prefix` (dictionary "RELATED" chips).
+   * Uses a range bound against the PRIMARY KEY index (`sqlite_autoindex_words_1`)
+   * instead of case-insensitive LIKE, avoiding a full 110k-row scan.
+   */
   async searchPrefix(prefix: string, limit: number = 10): Promise<string[]> {
     const db = await this.getDb();
     if (!db) return [];
     const normalized = prefix.toLowerCase().trim();
     if (!normalized) return [];
-    const escaped = normalized.replace(/[%_\\]/g, '\\$&');
-    const rows = await db.getAllAsync<{ word: string }>(
-      `SELECT word FROM words WHERE id LIKE ? ESCAPE '\\' ORDER BY LENGTH(id), id LIMIT ?`,
-      `${escaped}%`,
-      limit,
-    );
-    return rows.map((r) => r.word);
+    const upper = prefixUpperBound(normalized);
+    const fetchLimit = Math.min(Math.max(limit * 4, limit), 80);
+    const rows = upper
+      ? await db.getAllAsync<{ word: string }>(
+          'SELECT word FROM words WHERE id >= ? AND id < ? ORDER BY id LIMIT ?',
+          normalized,
+          upper,
+          fetchLimit,
+        )
+      : await db.getAllAsync<{ word: string }>(
+          'SELECT word FROM words WHERE id >= ? ORDER BY id LIMIT ?',
+          normalized,
+          fetchLimit,
+        );
+    return rows
+      .map((r) => r.word)
+      .sort((a, b) => a.length - b.length || a.localeCompare(b))
+      .slice(0, limit);
   }
 
-  /** Exact word lookup from SQLite. Returns null when absent. */
+  /** Exact word lookup from SQLite with a small in-memory LRU cache. */
   async getWord(word: string): Promise<any | null> {
-    const db = await this.getDb();
-    if (!db) return null;
-
     const normalized = word.toLowerCase().trim();
     if (!normalized) return null;
+
+    if (this.wordCache.has(normalized)) {
+      const hit = this.wordCache.get(normalized) ?? null;
+      this.cacheWord(normalized, hit);
+      return hit;
+    }
+
+    const db = await this.getDb();
+    if (!db) return null;
 
     const row = await db.getFirstAsync<WordRow>(
       'SELECT * FROM words WHERE id = ?',
       normalized,
     );
-    if (!row) return null;
-
-    return {
-      word: row.word,
-      definition: row.definition,
-      pos: row.pos,
-      difficulty: row.difficulty,
-      synonyms: parseJsonArray(row.synonyms),
-      antonyms: parseJsonArray(row.antonyms),
-      tags: parseJsonArray(row.tags),
-      example_corpus: row.example_corpus,
-      ai_example: row.ai_example,
-      created_at: row.created_at,
-    };
+    const mapped = row ? this.mapWordRow(row, false) : null;
+    this.cacheWord(normalized, mapped);
+    return mapped;
   }
 
   /** Bulk exact lookup. Returns a map of word -> { definition, pos, difficulty }. */

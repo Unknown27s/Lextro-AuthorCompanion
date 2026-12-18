@@ -1,4 +1,11 @@
-import { MIN_WORD_LENGTH, tokenize, buildWordIndex, searchWords } from '../bookWordIndex';
+import {
+  MIN_WORD_LENGTH,
+  tokenize,
+  buildWordIndex,
+  searchWords,
+  buildInvertedWordIndex,
+  searchInvertedIndex,
+} from '../bookWordIndex';
 import type { BookPage } from '../../types/books';
 
 const page = (index: number, text: string): BookPage => ({
@@ -51,5 +58,24 @@ describe('searchWords', () => {
 
   it('returns nothing for an empty query', () => {
     expect(searchWords(buildWordIndex([page(0, 'sea')]), '   ')).toEqual([]);
+  });
+});
+
+describe('inverted word index', () => {
+  it('ranks exact, prefix, and substring hits and deduplicates pages', () => {
+    const inv = buildInvertedWordIndex([
+      page(0, 'cat cat catalog'),
+      page(2, 'scatter cat'),
+      page(5, 'bobcat'),
+    ]);
+    const hits = searchInvertedIndex(inv, 'cat', 10);
+    expect(hits.map((h) => h.word)).toEqual(['cat', 'catalog', 'scatter', 'bobcat']);
+    expect(hits[0].pageIndexes).toEqual([0, 2]);
+  });
+
+  it('respects result limit and returns empty for blank query', () => {
+    const inv = buildInvertedWordIndex([page(0, 'cat catalog scatter bobcat')]);
+    expect(searchInvertedIndex(inv, 'cat', 2)).toHaveLength(2);
+    expect(searchInvertedIndex(inv, '   ', 10)).toEqual([]);
   });
 });

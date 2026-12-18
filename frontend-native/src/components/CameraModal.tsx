@@ -131,15 +131,45 @@ export default function CameraModal({ visible, onClose }: CameraModalProps) {
         localStorageApi.getUserVocab().map((v) => v.vocab_item.word.toLowerCase()),
       );
       const found: OcrMatch[] = [];
+      const exactMap = await sqliteService.getWordsExact(candidates);
+      const misses: string[] = [];
+
       for (const candidate of candidates) {
         if (found.length >= 24) break;
-        try {
-          const item = await lookupWord(candidate);
-          if (item) {
-            found.push({ word: item, saved: saved.has(item.word.toLowerCase()) });
+        const exact = exactMap[candidate.toLowerCase()];
+        if (exact) {
+          const item: VocabItem = {
+            id: candidate.toLowerCase(),
+            word: candidate.toLowerCase(),
+            pos: exact.pos || 'word',
+            difficulty: (exact.difficulty as VocabItem['difficulty']) || 'medium',
+            definition: exact.definition,
+            example_corpus: '',
+            ai_example: '',
+            synonyms: [],
+            antonyms: [],
+            tags: [],
+            created_at: '',
+          };
+          found.push({ word: item, saved: saved.has(item.word.toLowerCase()) });
+        } else {
+          misses.push(candidate);
+        }
+      }
+
+      if (found.length < 24 && misses.length > 0) {
+        const seen = new Set(found.map((m) => m.word.word.toLowerCase()));
+        for (const candidate of misses) {
+          if (found.length >= 24) break;
+          try {
+            const item = await lookupWord(candidate);
+            if (item && !seen.has(item.word.toLowerCase())) {
+              seen.add(item.word.toLowerCase());
+              found.push({ word: item, saved: saved.has(item.word.toLowerCase()) });
+            }
+          } catch {
+            // skip lookup failures for individual candidates
           }
-        } catch {
-          // skip lookup failures for individual candidates
         }
       }
       setMatches(found);

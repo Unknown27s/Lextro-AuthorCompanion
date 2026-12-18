@@ -5,7 +5,6 @@
  * instead of relying on browser global. All dictionary logic is identical.
  */
 
-import { Platform } from 'react-native';
 import { wordLoadingService } from './wordLoadingService';
 import { responsiveService } from './responsiveService';
 
@@ -82,9 +81,5 @@ class DictionaryService {
 
 export const dictionaryService = new DictionaryService();
 
-// Web only: warm the in-memory dictionary ahead of time. On native it is a lazy
-// fallback behind the prebuilt SQLite backend, so eager-loading it here would
-// parse ~110k entries during startup and stall the JS thread.
-if (Platform.OS === 'web') {
-  dictionaryService.initialize().catch(console.error);
-}
+// Lazy on both native and web: avoids downloading, inflating, and parsing the
+// 58 MB JSON dictionary on the startup path before first paint.

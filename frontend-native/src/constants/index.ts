@@ -26,8 +26,6 @@ export const APP_CONFIG = {
   name: 'Lextro',
   slug: 'lextro',
   version: '1.0.0',
-  dictionaryAsset: require('../../assets/dictionary_indexed.json.gz'),
-  dictionaryClassifiedAsset: require('../../assets/dictionary_classified.json.gz'),
   pageSize: 10,
   maxSuggestionWords: 3,
   minWordLengthForScan: 5,

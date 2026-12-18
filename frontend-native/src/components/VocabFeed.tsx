@@ -49,15 +49,12 @@ export default function VocabFeed({
     }, [allWords]);
 
     useEffect(() => {
-        loadInitialWords();
-    }, [showOnlySaved, showTypeSelector, pageSize]);
-
-    // Refresh saved words when storage changes
-    useEffect(() => {
         if (showOnlySaved) {
             loadSavedWords();
+        } else {
+            loadInitialWords();
         }
-    }, [showOnlySaved, pageSize]);
+    }, [showOnlySaved, showTypeSelector, pageSize]);
 
     const loadSavedWords = useCallback(() => {
         try {
@@ -97,8 +94,6 @@ export default function VocabFeed({
     }, [showOnlySaved, pageSize]);
 
     const loadInitialWords = useCallback(() => {
-        if (isLoading) return;
-
         if (showOnlySaved) {
             loadSavedWords();
         } else if (showTypeSelector) {

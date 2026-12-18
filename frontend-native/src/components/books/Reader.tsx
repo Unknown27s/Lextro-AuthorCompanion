@@ -19,54 +19,109 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { colors, fonts, spacing, typeScale } from '../../theme';
 import type { Book, BookPage, PageWord, WordHit } from '../../types/books';
 import { bookmarkService } from '../../services/bookmarkService';
-import { buildWordIndex, searchWords, wordsForPage } from '../../services/bookWordIndex';
+import { bookReaderService } from '../../services/bookReaderService';
+import { buildWordIndex, searchInvertedIndex, wordsForPage } from '../../services/bookWordIndex';
 import { PageText } from './PageText';
 
 interface ReaderProps {
   book: Book;
   pages: BookPage[];
   startPage: number;
-  onClose: () => void;
+  onClose: (lastPageIndex?: number) => void;
   onWordPress: (word: string) => void;
+  onAddNote?: (pageNumber: number, chapterTitle?: string) => void;
   activeWord?: string | null;
   overlay?: React.ReactNode;
 }
 
 const MAX_SEARCH_RESULTS = 40;
 const MIN_SEARCH_QUERY = 2;
+const SEARCH_DEBOUNCE_MS = 120;
+const POSITION_DEBOUNCE_MS = 500;
 
-export function Reader({ book, pages, startPage, onClose, onWordPress, activeWord, overlay }: ReaderProps) {
+export function Reader({
+  book,
+  pages,
+  startPage,
+  onClose,
+  onWordPress,
+  onAddNote,
+  activeWord,
+  overlay,
+}: ReaderProps) {
   const lastPage = Math.max(0, pages.length - 1);
   const [pageIndex, setPageIndex] = useState(() => Math.min(Math.max(0, startPage), lastPage));
   const [panelOpen, setPanelOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [bookmarked, setBookmarked] = useState(false);
   const scroller = useRef<ScrollView>(null);
+  const latestPageRef = useRef(pageIndex);
+  latestPageRef.current = pageIndex;
+  const positionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < MIN_SEARCH_QUERY) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedQuery(trimmed), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query]);
 
   const page = pages[pageIndex];
-  const trimmedQuery = query.trim();
-  const searching = trimmedQuery.length >= MIN_SEARCH_QUERY;
+  const searching = debouncedQuery.length >= MIN_SEARCH_QUERY;
 
   const pageWords = useMemo<PageWord[]>(
     () => (page ? wordsForPage(buildWordIndex([page]), page.index) : []),
     [page],
   );
 
+  // Built lazily once per book and cached on bookReaderService.
   const searchIndex = useMemo(
-    () => (searching ? buildWordIndex(pages) : []),
-    [searching, pages],
+    () => (searching ? bookReaderService.getSearchIndex(book.id, pages) : null),
+    [searching, book.id, pages],
   );
 
   const results = useMemo<WordHit[]>(
-    () => (searching ? searchWords(searchIndex, trimmedQuery).slice(0, MAX_SEARCH_RESULTS) : []),
-    [searching, searchIndex, trimmedQuery],
+    () => (searchIndex ? searchInvertedIndex(searchIndex, debouncedQuery, MAX_SEARCH_RESULTS) : []),
+    [searchIndex, debouncedQuery],
+  );
+
+  const flushPosition = useCallback(
+    (targetPage: number) => {
+      if (positionTimerRef.current) {
+        clearTimeout(positionTimerRef.current);
+        positionTimerRef.current = null;
+      }
+      if (pages.length > 0) {
+        bookmarkService.setPosition(book.id, targetPage, pages.length);
+      }
+    },
+    [book.id, pages.length],
   );
 
   useEffect(() => {
     if (!page) return;
-    bookmarkService.setPosition(book.id, pageIndex, pages.length);
     setBookmarked(bookmarkService.isBookmarked(book.id, page.index));
+    if (positionTimerRef.current) clearTimeout(positionTimerRef.current);
+    positionTimerRef.current = setTimeout(() => {
+      positionTimerRef.current = null;
+      bookmarkService.setPosition(book.id, pageIndex, pages.length);
+    }, POSITION_DEBOUNCE_MS);
   }, [book.id, page, pageIndex, pages.length]);
+
+  useEffect(() => {
+    return () => {
+      flushPosition(latestPageRef.current);
+    };
+  }, [flushPosition]);
+
+  const handleClose = useCallback(() => {
+    flushPosition(latestPageRef.current);
+    onClose(latestPageRef.current);
+  }, [flushPosition, onClose]);
 
   const goToPage = useCallback(
     (next: number) => {
@@ -90,11 +145,11 @@ export function Reader({ book, pages, startPage, onClose, onWordPress, activeWor
 
   if (!page) {
     return (
-      <Modal visible animationType="slide" onRequestClose={onClose}>
+      <Modal visible animationType="slide" onRequestClose={handleClose}>
         <SafeAreaView style={styles.container}>
           <View style={styles.emptyWrap}>
             <Text style={styles.emptyText}>THIS BOOK HAS NO PAGES</Text>
-            <TouchableOpacity onPress={onClose} style={styles.navBtn} activeOpacity={0.8}>
+            <TouchableOpacity onPress={handleClose} style={styles.navBtn} activeOpacity={0.8}>
               <Text style={styles.navText}>✕ CLOSE</Text>
             </TouchableOpacity>
           </View>
@@ -108,11 +163,11 @@ export function Reader({ book, pages, startPage, onClose, onWordPress, activeWor
   const atLast = pageIndex >= lastPage;
 
   return (
-    <Modal visible animationType="slide" onRequestClose={onClose}>
+    <Modal visible animationType="slide" onRequestClose={handleClose}>
       <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
         <View style={styles.topBar}>
           <TouchableOpacity
-            onPress={onClose}
+            onPress={handleClose}
             style={styles.topBtn}
             accessibilityLabel="Close reader"
             activeOpacity={0.8}
@@ -122,16 +177,31 @@ export function Reader({ book, pages, startPage, onClose, onWordPress, activeWor
           <Text style={styles.topTitle} numberOfLines={1}>
             {book.title.toUpperCase()}
           </Text>
-          <TouchableOpacity
-            onPress={toggleBookmark}
-            style={styles.topBtn}
-            accessibilityLabel="Toggle bookmark"
-            activeOpacity={0.8}
-          >
-            <Text style={[styles.topBtnText, bookmarked && styles.markActive]}>
-              {bookmarked ? '★ MARKED' : '☆ MARK'}
-            </Text>
-          </TouchableOpacity>
+          <View style={styles.topActions}>
+            {onAddNote && (
+              <TouchableOpacity
+                onPress={() => {
+                  flushPosition(pageIndex);
+                  onAddNote(page.index + 1, page.chapterTitle);
+                }}
+                style={styles.topBtn}
+                accessibilityLabel="Add note for this page"
+                activeOpacity={0.8}
+              >
+                <Text style={styles.topBtnText}>＋ NOTE</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              onPress={toggleBookmark}
+              style={styles.topBtn}
+              accessibilityLabel="Toggle bookmark"
+              activeOpacity={0.8}
+            >
+              <Text style={[styles.topBtnText, bookmarked && styles.markActive]}>
+                {bookmarked ? '★ MARKED' : '☆ MARK'}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
         <ScrollView
@@ -162,7 +232,7 @@ export function Reader({ book, pages, startPage, onClose, onWordPress, activeWor
               accessibilityLabel="Search words in this book"
             />
             {searching && results.length === 0 ? (
-              <Text style={styles.panelEmpty}>NO MATCHES FOR “{trimmedQuery.toUpperCase()}”</Text>
+              <Text style={styles.panelEmpty}>NO MATCHES FOR “{debouncedQuery.toUpperCase()}”</Text>
             ) : (
               <ScrollView
                 style={styles.chipScroll}
@@ -271,6 +341,11 @@ const styles = StyleSheet.create({
   },
   topBtn: {
     paddingVertical: 4,
+  },
+  topActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
   topBtnText: {
     ...typeScale.labelMono,

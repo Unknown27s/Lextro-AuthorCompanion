@@ -29,29 +29,36 @@ class WordLoadingService {
   private fullIndex: Record<string, number> | null = null;
   private fullIndexKeys: string[] | null = null;
   private dictionaryAssetUri: string | null = null;
+  private initPromise: Promise<void> | null = null;
 
   /**
    * Initialize word loading service.
-   * Loads and decompresses the bundled dictionary asset.
+   * Loads and decompresses the bundled dictionary asset (deduped across callers).
    */
   async initialize(): Promise<void> {
     if (this.fullDictionaryData) {
       return; // Already loaded
     }
-
-    try {
-      console.log('[wordLoading] Loading dictionary...');
-
-      // Load the compressed dictionary from bundled assets
-      await this.loadDictionaryFromAsset();
-
-      console.log(
-        `[wordLoading] Loaded dictionary with ${this.fullDictionaryData!.length} words`,
-      );
-    } catch (error) {
-      console.error('[wordLoading] Failed to load dictionary:', error);
-      throw error;
+    if (this.initPromise) {
+      return this.initPromise;
     }
+
+    this.initPromise = (async () => {
+      try {
+        console.log('[wordLoading] Loading dictionary...');
+        await this.loadDictionaryFromAsset();
+        console.log(
+          `[wordLoading] Loaded dictionary with ${this.fullDictionaryData!.length} words`,
+        );
+      } catch (error) {
+        console.error('[wordLoading] Failed to load dictionary:', error);
+        throw error;
+      } finally {
+        this.initPromise = null;
+      }
+    })();
+
+    return this.initPromise;
   }
 
   /**
@@ -150,17 +157,8 @@ class WordLoadingService {
       return null;
     }
 
-    // Returns the word data
-    const wordData = this.fullDictionaryData![wordIndex];
-
-    // Cache to storage
-    try {
-      await storageService.setItem(`word_${normalizedWord}`, wordData, 30);
-    } catch (error) {
-      console.warn('[wordLoading] Failed to cache word:', error);
-    }
-
-    return wordData;
+    // Returns the word data (already O(1) in memory — do not copy into AsyncStorage).
+    return this.fullDictionaryData![wordIndex];
   }
 
   /**

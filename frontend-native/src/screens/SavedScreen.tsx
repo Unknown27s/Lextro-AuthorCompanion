@@ -20,9 +20,10 @@ import {
   SectionList,
   StyleSheet,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { localStorageApi } from '../api/client';
 import { sqliteService } from '../services/sqliteService';
-import { VocabItem } from '../types';
+import { UserVocabItem, VocabItem } from '../types';
 import ScreenShell from '../components/ScreenShell';
 import WordDetailModal from '../components/WordDetailModal';
 import { colors, fonts, typeScale, spacing, frame } from '../theme';
@@ -58,13 +59,39 @@ const pad = (n: number): string => String(n).padStart(3, '0');
 export default function SavedScreen() {
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [savedVocab, setSavedVocab] = useState<UserVocabItem[]>(() => localStorageApi.getUserVocab());
   const [dictRows, setDictRows] = useState<LibraryRow[]>([]);
   const [detailWord, setDetailWord] = useState<VocabItem | null>(null);
   const searchInputRef = useRef<TextInput>(null);
+  const detailRequestRef = useRef(0);
 
-  // Dictionary fallback: the Library is a mirror of saved vocab, so with
-  // nothing saved yet every query would be a dead end. Surface offline
-  // dictionary hits (SQLite) so search always returns specimens.
+  const refreshSaved = useCallback(() => {
+    setSavedVocab(localStorageApi.getUserVocab());
+  }, []);
+
+  useFocusEffect(refreshSaved);
+
+  const savedWordSet = useMemo(
+    () => new Set(savedVocab.map((v) => v.vocab_item.word.toLowerCase())),
+    [savedVocab],
+  );
+
+  // Dedupe and sort saved vocab once per change instead of on every keystroke.
+  const allSavedRows = useMemo<LibraryRow[]>(() => {
+    const seen = new Set<string>();
+    const rows: LibraryRow[] = [];
+    for (const sv of savedVocab) {
+      const key = sv.vocab_item.word.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({ no: pad(rows.length + 1), item: sv.vocab_item });
+    }
+    rows.sort((a, b) => a.item.word.localeCompare(b.item.word));
+    return rows;
+  }, [savedVocab]);
+
+  // Query offline dictionary (SQLite PK-prefix first, then FTS5) so search
+  // always returns specimens even when saved words partially match.
   useEffect(() => {
     const q = query.trim();
     if (!q) {
@@ -72,11 +99,9 @@ export default function SavedScreen() {
       return;
     }
     let cancelled = false;
-    // Debounced: searchFts hits SQLite on every keystroke otherwise, which
-    // queues a fresh FTS query per character while typing.
     const timer = setTimeout(() => {
       sqliteService
-        .searchFts(q, 50)
+        .searchFts(q, 50, { summary: true })
         .then((rows) => {
           if (cancelled) return;
           setDictRows(
@@ -101,51 +126,55 @@ export default function SavedScreen() {
         .catch(() => {
           if (!cancelled) setDictRows([]);
         });
-    }, 250);
+    }, 120);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
   }, [query]);
 
-  const buildSections = useCallback((): LibrarySection[] => {
-    const savedVocab = localStorageApi.getUserVocab();
-    const seen = new Set<string>();
-    const rows: LibraryRow[] = [];
-
-    for (const sv of savedVocab) {
-      const key = sv.vocab_item.word.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      rows.push({ no: pad(rows.length + 1), item: sv.vocab_item });
-    }
-
-    rows.sort((a, b) => a.item.word.localeCompare(b.item.word));
-
-    const filtered = query.trim()
-      ? rows.filter(
-          (r) =>
-            r.item.word.toLowerCase().includes(query.trim().toLowerCase()) ||
-            r.item.definition.toLowerCase().includes(query.trim().toLowerCase()),
-        )
-      : rows;
-
-    const source = filtered.length > 0 ? filtered : dictRows;
-
-    const sections: LibrarySection[] = [];
-    for (const row of source) {
-      const letter = row.item.word.charAt(0).toUpperCase();
-      const last = sections[sections.length - 1];
-      if (last && last.title === letter) {
-        last.data.push(row);
-      } else {
-        sections.push({ title: letter, data: [row] });
+  const sections = useMemo<LibrarySection[]>(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      const grouped: LibrarySection[] = [];
+      for (const row of allSavedRows) {
+        const letter = row.item.word.charAt(0).toUpperCase();
+        const last = grouped[grouped.length - 1];
+        if (last && last.title === letter) {
+          last.data.push(row);
+        } else {
+          grouped.push({ title: letter, data: [row] });
+        }
       }
+      return grouped;
     }
-    return sections;
-  }, [query, dictRows]);
 
-  const sections = useMemo(buildSections, [query, dictRows]);
+    const filteredSaved = allSavedRows.filter(
+      (r) =>
+        r.item.word.toLowerCase().includes(q) ||
+        r.item.definition.toLowerCase().includes(q),
+    );
+    const matchedSavedWords = new Set(
+      filteredSaved.map((r) => r.item.word.toLowerCase()),
+    );
+    const extraDict = dictRows.filter(
+      (r) => !matchedSavedWords.has(r.item.word.toLowerCase()),
+    );
+
+    const out: LibrarySection[] = [];
+    if (filteredSaved.length > 0) {
+      out.push({ title: 'SAVED', data: filteredSaved });
+    }
+    if (extraDict.length > 0) {
+      out.push({ title: 'DICTIONARY', data: extraDict });
+    }
+    return out;
+  }, [query, allSavedRows, dictRows]);
+
+  const totalCount = useMemo(
+    () => sections.reduce((n, s) => n + s.data.length, 0),
+    [sections],
+  );
 
   const renderHeader = useCallback(() => (
     <View style={styles.searchWrap}>
@@ -169,27 +198,53 @@ export default function SavedScreen() {
         )}
       </View>
       <Text style={styles.searchCount}>
-        SPECIMENS: {String(sections.reduce((n, s) => n + s.data.length, 0)).padStart(3, '0')}
+        SPECIMENS: {String(totalCount).padStart(3, '0')}
       </Text>
     </View>
-  ), [query, sections]);
+  ), [query, totalCount]);
 
-  const renderSectionHeader = ({ section }: { section: LibrarySection }) => (
+  const renderSectionHeader = useCallback(({ section }: { section: LibrarySection }) => (
     <View style={styles.sectionHeader}>
       <Text style={styles.sectionLetter}>{section.title}</Text>
       <View style={styles.sectionRule} />
     </View>
-  );
+  ), []);
 
-  const renderRow = ({ item: row }: { item: LibraryRow }) => {
+  const openDetail = useCallback(async (row: LibraryRow) => {
+    const requestId = ++detailRequestRef.current;
+    setSelectedId((prev) => (prev === row.item.id ? null : row.item.id));
+    setDetailWord(row.item);
+    // Dictionary summary rows skip JSON arrays; hydrate full detail lazily.
+    if (!row.item.created_at && row.item.synonyms.length === 0) {
+      try {
+        const full = await sqliteService.getWord(row.item.word);
+        if (full && detailRequestRef.current === requestId) {
+          setDetailWord({
+            id: full.word.toLowerCase(),
+            word: full.word,
+            pos: full.pos || row.item.pos,
+            difficulty: (full.difficulty as VocabItem['difficulty']) || 'medium',
+            definition: full.definition,
+            example_corpus: full.example_corpus,
+            ai_example: full.ai_example,
+            synonyms: full.synonyms,
+            antonyms: full.antonyms,
+            tags: full.tags,
+            created_at: full.created_at,
+          });
+        }
+      } catch {
+        // keep summary row visible
+      }
+    }
+  }, []);
+
+  const renderRow = useCallback(({ item: row }: { item: LibraryRow }) => {
     const isSelected = selectedId === row.item.id;
     return (
       <TouchableOpacity
         activeOpacity={0.8}
-        onPress={() => {
-          setSelectedId(isSelected ? null : row.item.id);
-          setDetailWord(row.item);
-        }}
+        onPress={() => openDetail(row)}
         style={[styles.row, isSelected && styles.rowSelected]}
       >
         <Text style={[styles.rowNo, isSelected && styles.rowTextActive]}>{`[NO. ${row.no}]`}</Text>
@@ -207,7 +262,7 @@ export default function SavedScreen() {
         {isSelected && <Text style={styles.rowCaret}>→</Text>}
       </TouchableOpacity>
     );
-  };
+  }, [selectedId, openDetail]);
 
   const renderEmpty = () => (
     <View style={styles.empty}>
@@ -226,7 +281,7 @@ export default function SavedScreen() {
         <Text style={styles.topBarLabel}>[LIBRARY]</Text>
         <Text style={styles.topBarTitle}>TYPE FOUNDRY</Text>
         <Text style={styles.topBarCount}>
-          {String(sections.reduce((n, s) => n + s.data.length, 0)).padStart(3, '0')}
+          {String(totalCount).padStart(3, '0')}
         </Text>
       </View>
 
@@ -237,11 +292,14 @@ export default function SavedScreen() {
 
       <SectionList
         sections={sections}
-        extraData={query}
-        keyExtractor={(row) => row.item.id}
+        extraData={selectedId}
+        keyExtractor={(row) => `${row.no}-${row.item.id}`}
         renderItem={renderRow}
         renderSectionHeader={renderSectionHeader}
         stickySectionHeadersEnabled
+        initialNumToRender={20}
+        maxToRenderPerBatch={20}
+        windowSize={7}
         ListEmptyComponent={renderEmpty}
         contentContainerStyle={styles.listContent}
         keyboardShouldPersistTaps="handled"
@@ -251,9 +309,7 @@ export default function SavedScreen() {
       {detailWord && (
         <WordDetailModal
           item={detailWord}
-          isSaved={localStorageApi.getUserVocab().some(
-            (v) => v.vocab_item.word.toLowerCase() === detailWord.word.toLowerCase(),
-          )}
+          isSaved={savedWordSet.has(detailWord.word.toLowerCase())}
           onClose={() => setDetailWord(null)}
           onSave={(id, item) => {
             const target = item ?? detailWord;
@@ -270,6 +326,7 @@ export default function SavedScreen() {
                 localStorageApi.removeVocab(itemToRemove.id);
               }
             }
+            refreshSaved();
           }}
           onPractice={() => setDetailWord(null)}
           onUseInDocument={() => setDetailWord(null)}
